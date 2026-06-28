@@ -1,0 +1,22 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.env
+
+# Node
+node_modules/
+dist/
+frontend/dist/
+frontend/node_modules/
+
+# OS
+.DS_Store
+
+# Data/models (potentially large)
+*.onnx
+*.npz
+
+# Logs
+*.log
