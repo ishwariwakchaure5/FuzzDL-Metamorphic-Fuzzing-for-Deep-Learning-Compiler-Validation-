@@ -21,23 +21,22 @@ function App() {
   const [running, setRunning] = useState(false)
   const [showDetailsModal, setShowDetailsModal] = useState(false)
   const wsRef = useRef<WebSocket | null>(null)
-  const csvBlobUrlRef = useRef<string | null>(null)
 
   const passRate = useMemo(() => `${passRateValue.toFixed(1)}%`, [passRateValue])
-  const csvDownloadUrl = useMemo(() => {
-    if (csvBlobUrlRef.current) {
-      URL.revokeObjectURL(csvBlobUrlRef.current)
-      csvBlobUrlRef.current = null
-    }
+  // Build the CSV only when the user clicks download.
+  const downloadCsv = () => {
     const rows = [
       ['Session ID', 'Node Name', 'Trap Type', 'Delta'],
       ...bugs.map((bug) => [bug.sessionId, bug.nodeName, bug.trapType, bug.delta]),
     ]
     const csv = rows.map((row) => row.join(',')).join('\n')
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }))
-    csvBlobUrlRef.current = url
-    return url
-  }, [bugs])
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'fuzzing_report.csv'
+    link.click()
+    URL.revokeObjectURL(url)
+  }
 
   const appendLog = (line: string) => {
     setLogs((prev) => {
@@ -53,15 +52,7 @@ function App() {
     }
   }
 
-  useEffect(
-    () => () => {
-      closeSocket()
-      if (csvBlobUrlRef.current) {
-        URL.revokeObjectURL(csvBlobUrlRef.current)
-      }
-    },
-    [],
-  )
+  useEffect(() => () => closeSocket(), [])
 
   const handleLaunch = async (payload: LaunchPayload) => {
     if (!payload.modelFile || running) {
@@ -77,7 +68,7 @@ function App() {
     setPassRateValue(0)
 
     try {
-      const apiBase = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000'
+      const apiBase = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080'
       const formData = new FormData()
       formData.append('model_file', payload.modelFile)
       if (payload.seedFile) {
@@ -181,13 +172,13 @@ function App() {
             <div className="mb-4 flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-200">Executive Dashboard</h2>
               <div className="flex items-center gap-2">
-                <a
-                  href={csvDownloadUrl}
-                  download="fuzzing_report.csv"
+                <button
+                  type="button"
+                  onClick={downloadCsv}
                   className="rounded-2xl border border-slate-600 bg-[#202229] px-3.5 py-2 text-xs font-semibold text-slate-100 transition hover:border-slate-500 hover:bg-[#272b33]"
                 >
                   Download CSV
-                </a>
+                </button>
                 <button
                   type="button"
                   onClick={() => setShowDetailsModal(true)}
