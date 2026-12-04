@@ -10,10 +10,10 @@ import numpy as np
 import onnx
 from onnx import GraphProto, NodeProto
 
-from detector import DivergenceDetector
-from executor import CompilerBackend
-from models import MutationRecord
-from transformations import (
+from backend.detector import DivergenceDetector
+from backend.executor import CompilerBackend
+from backend.models import MutationRecord
+from backend.transformations import (
     DynamicDimensionSaboteur,
     DimensionalityMirage,
     NullifiedHeavyweightSaboteur,
@@ -64,11 +64,17 @@ def apply_mutation_records(
 class DeltaDebugger:
     """Binary-split delta debugging over a mutation ledger using an executor + oracle."""
 
-    __slots__ = ("executor", "detector")
+    __slots__ = ("executor", "detector", "provider")
 
-    def __init__(self, executor: CompilerBackend, detector: DivergenceDetector) -> None:
+    def __init__(
+        self,
+        executor: CompilerBackend,
+        detector: DivergenceDetector,
+        provider: str = "CPUExecutionProvider",
+    ) -> None:
         self.executor: CompilerBackend = executor
         self.detector: DivergenceDetector = detector
+        self.provider = provider
 
     def _test_mutations(
         self,
@@ -86,7 +92,7 @@ class DeltaDebugger:
         except ValueError:
             # Subset can be dependency-invalid when ddmin excludes prerequisite mutations.
             return False
-        self.executor.initialize_session(work)
+        self.executor.initialize_session(work, provider=self.provider)
         mutated_outputs = self.executor.run(inputs)
         passed, _ = self.detector.compare(
             baseline_outputs, mutated_outputs, threshold
@@ -111,7 +117,7 @@ class DeltaDebugger:
             raise ValueError("ledger must be non-empty for delta debugging.")
 
         baseline_copy = copy.deepcopy(baseline_model)
-        self.executor.initialize_session(baseline_copy)
+        self.executor.initialize_session(baseline_copy, provider=self.provider)
         baseline_outputs = self.executor.run(inputs)
 
         if not self._test_mutations(

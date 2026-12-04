@@ -98,7 +98,7 @@ class InvalidMutantError(RuntimeError):
 
 
 class ORTBackend(CompilerBackend):
-    """onnxruntime backend pinned to the CPU execution provider."""
+    """onnxruntime backend. Uses the chosen provider, with CPU as a fallback."""
 
     __slots__ = ("_session",)
 
@@ -108,11 +108,18 @@ class ORTBackend(CompilerBackend):
     def initialize_session(
         self, model_proto: onnx.ModelProto, provider: str = "CPUExecutionProvider"
     ) -> None:
+        # Always keep CPU as a fallback, but do not list it twice.
+        providers = [provider]
+        if provider != "CPUExecutionProvider":
+            providers.append("CPUExecutionProvider")
+        options = ort.SessionOptions()
+        # Only show errors. Mutants trigger harmless shape-merge warnings in ORT.
+        options.log_severity_level = 3
         try:
             self._session = ort.InferenceSession(
                 model_proto.SerializeToString(),
-                sess_options=ort.SessionOptions(),
-                providers=[provider, "CPUExecutionProvider"],
+                sess_options=options,
+                providers=providers,
             )
         except Exception as exc:
             message = str(exc)

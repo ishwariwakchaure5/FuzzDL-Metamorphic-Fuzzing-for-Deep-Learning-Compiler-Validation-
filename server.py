@@ -8,6 +8,7 @@ import io
 import tempfile
 import threading
 import uuid
+from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -153,7 +154,7 @@ def _run_fuzz_job(
             backend = ORTBackend()
             executor = PipelineExecutor(backend, provider=job["execution_provider"])
             oracle = DivergenceDetector()
-            debugger = DeltaDebugger(ORTBackend(), oracle)
+            debugger = DeltaDebugger(ORTBackend(), oracle, provider=job["execution_provider"])
 
             base_model = ingestor.load_and_freeze(str(tmp_path))
             working_model = base_model
@@ -280,12 +281,17 @@ def _run_fuzz_job(
                 if not passed:
                     minimized: tuple[MutationRecord, ...] = tuple()
                     if iter_ledger:
-                        minimized = debugger.isolate_fault(
-                            baseline_model=healthy_backup,
-                            ledger=tuple(iter_ledger),
-                            inputs=feeds,
-                            threshold=job["tolerance_tau"],
-                        )
+                        try:
+                            minimized = debugger.isolate_fault(
+                                baseline_model=healthy_backup,
+                                ledger=tuple(iter_ledger),
+                                inputs=feeds,
+                                threshold=job["tolerance_tau"],
+                            )
+                        except Exception as exc:
+                            # Shrinking failed, so keep the full ledger as the answer.
+                            emit("log", message=f"Delta debugging failed: {exc}")
+                            minimized = tuple(iter_ledger)
 
                     if len(minimized) >= 1:
                         root = minimized[-1]
@@ -310,8 +316,10 @@ def _run_fuzz_job(
                     working_model = healthy_backup
                     continue
 
+                # Keep the mutant, but always compare against the original model's
+                # outputs. Every mutant should match the original, so small errors
+                # must not be allowed to add up step by step.
                 working_model = candidate_model
-                baseline_outputs = mutated_outputs
 
             session_summary = {
                 "Session ID": session_id,

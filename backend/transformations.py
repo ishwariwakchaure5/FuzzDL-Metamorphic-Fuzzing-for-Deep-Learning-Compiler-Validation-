@@ -12,34 +12,39 @@ from typing import Final
 import onnx
 from onnx import TensorProto, helper
 
-from models import MutationRecord
+from backend.models import MutationRecord
 
 _DEFAULT_TRAP_KEYS: Final[frozenset[str]] = frozenset({"math_trap", "layout_trap"})
-_FLOAT_ELEM_TYPES: Final[frozenset[int]] = frozenset(
-    {
-        TensorProto.FLOAT,
-        TensorProto.FLOAT16,
-        TensorProto.DOUBLE,
-    }
-)
+# Trap constants are float32, so only float32 tensors can be wrapped safely.
+_FLOAT_ELEM_TYPES: Final[frozenset[int]] = frozenset({TensorProto.FLOAT})
 
 
-def _rewire_consumers(
-    graph: onnx.GraphProto,
-    orig: str,
-    replacement: str,
-    trap_node_names: frozenset[str],
+def _detach_output(node: onnx.NodeProto, prefix: str) -> tuple[str, str]:
+    """Rename the node's first output so a trap can sit between it and its consumers.
+
+    Returns (trap_input, trap_output). The trap reads trap_input and must write
+    trap_output, which is the original tensor name. This way every consumer and
+    every graph output keeps the same name, so outputs can still be compared.
+    """
+    orig = node.output[0]
+    trap_input = f"{prefix}_src"
+    node.output[0] = trap_input
+    return trap_input, orig
+
+
+def _insert_after(
+    graph: onnx.GraphProto, node: onnx.NodeProto, new_nodes: list[onnx.NodeProto]
 ) -> None:
-    """Point every consumer of ``orig`` to ``replacement``, except trap subgraph nodes."""
-    for node in graph.node:
-        if node.name in trap_node_names:
-            continue
-        for i in range(len(node.input)):
-            if node.input[i] == orig:
-                node.input[i] = replacement
-    for out in graph.output:
-        if out.name == orig:
-            out.name = replacement
+    """Put new_nodes right after node so the graph stays topologically sorted."""
+    all_nodes = list(graph.node)
+    position = len(all_nodes)
+    for i, existing in enumerate(all_nodes):
+        if existing == node:
+            position = i + 1
+            break
+    ordered = all_nodes[:position] + new_nodes + all_nodes[position:]
+    del graph.node[:]
+    graph.node.extend(ordered)
 
 
 def _collect_declared_tensor_types(graph: onnx.GraphProto) -> dict[str, int]:
@@ -126,6 +131,7 @@ class TrigonometricSaboteur(TrapVisitor):
             )
 
         prefix = f"fuzz_trig_{uuid.uuid4().hex[:8]}"
+        src, orig = _detach_output(node, prefix)
         two_out = f"{prefix}_two"
         one_out = f"{prefix}_one"
         sin_o = f"{prefix}_sin"
@@ -134,7 +140,7 @@ class TrigonometricSaboteur(TrapVisitor):
         cos2_o = f"{prefix}_cos2"
         sum_o = f"{prefix}_sum_sq"
         trap_o = f"{prefix}_trap"
-        wrapped = f"{prefix}_wrapped"
+        wrapped = orig
 
         new_nodes: list[onnx.NodeProto] = [
             helper.make_node(
@@ -155,8 +161,8 @@ class TrigonometricSaboteur(TrapVisitor):
                     f"{prefix}_init1", TensorProto.FLOAT, [1], [1.0]
                 ),
             ),
-            helper.make_node("Sin", [orig], [sin_o], name=f"{prefix}_n_sin"),
-            helper.make_node("Cos", [orig], [cos_o], name=f"{prefix}_n_cos"),
+            helper.make_node("Sin", [src], [sin_o], name=f"{prefix}_n_sin"),
+            helper.make_node("Cos", [src], [cos_o], name=f"{prefix}_n_cos"),
             helper.make_node(
                 "Pow", [sin_o, two_out], [sin2_o], name=f"{prefix}_n_pow_sin"
             ),
@@ -170,13 +176,10 @@ class TrigonometricSaboteur(TrapVisitor):
                 "Sub", [sum_o, one_out], [trap_o], name=f"{prefix}_n_sub_one"
             ),
             helper.make_node(
-                "Add", [orig, trap_o], [wrapped], name=f"{prefix}_n_wrap_add"
+                "Add", [src, trap_o], [wrapped], name=f"{prefix}_n_wrap_add"
             ),
         ]
-        trap_names = frozenset(n.name for n in new_nodes)
-        graph = model.graph
-        graph.node.extend(new_nodes)
-        _rewire_consumers(graph, orig, wrapped, trap_names)
+        _insert_after(model.graph, node, new_nodes)
 
 
 class DimensionalityMirage(TrapVisitor):
@@ -192,11 +195,12 @@ class DimensionalityMirage(TrapVisitor):
             raise ValueError("Primary output name is empty.")
 
         prefix = f"fuzz_layout_{uuid.uuid4().hex[:8]}"
+        src, orig = _detach_output(node, prefix)
         neg1 = f"{prefix}_neg1"
         shape_o = f"{prefix}_shape"
         flat_o = f"{prefix}_flat"
         id_o = f"{prefix}_id"
-        restored = f"{prefix}_restored"
+        restored = orig
 
         new_nodes: list[onnx.NodeProto] = [
             helper.make_node(
@@ -208,9 +212,9 @@ class DimensionalityMirage(TrapVisitor):
                     f"{prefix}_init_neg1", TensorProto.INT64, [1], [-1]
                 ),
             ),
-            helper.make_node("Shape", [orig], [shape_o], name=f"{prefix}_n_shape"),
+            helper.make_node("Shape", [src], [shape_o], name=f"{prefix}_n_shape"),
             helper.make_node(
-                "Reshape", [orig, neg1], [flat_o], name=f"{prefix}_n_flatten"
+                "Reshape", [src, neg1], [flat_o], name=f"{prefix}_n_flatten"
             ),
             helper.make_node(
                 "Identity", [flat_o], [id_o], name=f"{prefix}_n_identity"
@@ -222,10 +226,7 @@ class DimensionalityMirage(TrapVisitor):
                 name=f"{prefix}_n_restore",
             ),
         ]
-        trap_names = frozenset(n.name for n in new_nodes)
-        graph = model.graph
-        graph.node.extend(new_nodes)
-        _rewire_consumers(graph, orig, restored, trap_names)
+        _insert_after(model.graph, node, new_nodes)
 
 
 class TranscendentalSaboteur(TrapVisitor):
@@ -245,17 +246,15 @@ class TranscendentalSaboteur(TrapVisitor):
             )
 
         prefix = f"fuzz_trans_{uuid.uuid4().hex[:8]}"
+        src, orig = _detach_output(node, prefix)
         exp_o = f"{prefix}_exp"
-        wrapped = f"{prefix}_wrapped"
+        wrapped = orig
 
         new_nodes: list[onnx.NodeProto] = [
-            helper.make_node("Exp", [orig], [exp_o], name=f"{prefix}_n_exp"),
+            helper.make_node("Exp", [src], [exp_o], name=f"{prefix}_n_exp"),
             helper.make_node("Log", [exp_o], [wrapped], name=f"{prefix}_n_log"),
         ]
-        trap_names = frozenset(n.name for n in new_nodes)
-        graph = model.graph
-        graph.node.extend(new_nodes)
-        _rewire_consumers(graph, orig, wrapped, trap_names)
+        _insert_after(model.graph, node, new_nodes)
 
 
 class NullifiedHeavyweightSaboteur(TrapVisitor):
@@ -275,16 +274,17 @@ class NullifiedHeavyweightSaboteur(TrapVisitor):
             )
 
         prefix = f"fuzz_dead_{uuid.uuid4().hex[:8]}"
+        src, orig = _detach_output(node, prefix)
         sin1_o = f"{prefix}_sin1"
         sin2_o = f"{prefix}_sin2"
         sin3_o = f"{prefix}_sin3"
         cos_o = f"{prefix}_cos"
         zero_o = f"{prefix}_zero"
         zeroed_o = f"{prefix}_zeroed"
-        wrapped = f"{prefix}_wrapped"
+        wrapped = orig
 
         new_nodes: list[onnx.NodeProto] = [
-            helper.make_node("Sin", [orig], [sin1_o], name=f"{prefix}_n_sin1"),
+            helper.make_node("Sin", [src], [sin1_o], name=f"{prefix}_n_sin1"),
             helper.make_node("Sin", [sin1_o], [sin2_o], name=f"{prefix}_n_sin2"),
             helper.make_node("Sin", [sin2_o], [sin3_o], name=f"{prefix}_n_sin3"),
             helper.make_node("Cos", [sin3_o], [cos_o], name=f"{prefix}_n_cos"),
@@ -299,13 +299,10 @@ class NullifiedHeavyweightSaboteur(TrapVisitor):
             ),
             helper.make_node("Mul", [cos_o, zero_o], [zeroed_o], name=f"{prefix}_n_mul0"),
             helper.make_node(
-                "Add", [orig, zeroed_o], [wrapped], name=f"{prefix}_n_wrap_add"
+                "Add", [src, zeroed_o], [wrapped], name=f"{prefix}_n_wrap_add"
             ),
         ]
-        trap_names = frozenset(n.name for n in new_nodes)
-        graph = model.graph
-        graph.node.extend(new_nodes)
-        _rewire_consumers(graph, orig, wrapped, trap_names)
+        _insert_after(model.graph, node, new_nodes)
 
 
 class DynamicDimensionSaboteur(TrapVisitor):
@@ -325,13 +322,14 @@ class DynamicDimensionSaboteur(TrapVisitor):
             )
 
         prefix = f"fuzz_dyn_{uuid.uuid4().hex[:8]}"
+        src, orig = _detach_output(node, prefix)
         one_i64_o = f"{prefix}_one_i64"
         nz_o = f"{prefix}_nonzero"
         size_o = f"{prefix}_size"
         size_f_o = f"{prefix}_size_f"
         one_f_o = f"{prefix}_one_f"
         dyn_zero_o = f"{prefix}_dyn_zero"
-        wrapped = f"{prefix}_wrapped"
+        wrapped = orig
 
         new_nodes: list[onnx.NodeProto] = [
             helper.make_node(
@@ -365,13 +363,10 @@ class DynamicDimensionSaboteur(TrapVisitor):
                 "Sub", [size_f_o, one_f_o], [dyn_zero_o], name=f"{prefix}_n_sub_zero"
             ),
             helper.make_node(
-                "Add", [orig, dyn_zero_o], [wrapped], name=f"{prefix}_n_wrap_add"
+                "Add", [src, dyn_zero_o], [wrapped], name=f"{prefix}_n_wrap_add"
             ),
         ]
-        trap_names = frozenset(n.name for n in new_nodes)
-        graph = model.graph
-        graph.node.extend(new_nodes)
-        _rewire_consumers(graph, orig, wrapped, trap_names)
+        _insert_after(model.graph, node, new_nodes)
 
 
 class GuidedMutator:
@@ -403,6 +398,11 @@ class GuidedMutator:
     ) -> tuple[onnx.ModelProto, list[MutationRecord]]:
         """Return a deep-copied, mutated model and the mutation ledger."""
         work = copy.deepcopy(model)
+        # Fill in types for inner tensors, so float-only traps can find targets.
+        try:
+            work = onnx.shape_inference.infer_shapes(work)
+        except Exception:
+            pass
         ledger: list[MutationRecord] = []
 
         for _ in range(self._depth):
@@ -414,12 +414,13 @@ class GuidedMutator:
             visitor = self._visitors.get(trap_key)
             if visitor is None:
                 continue
+            # Save the id before apply(), because apply() renames the output.
+            node_id = target.name if target.name else target.output[0]
             try:
                 visitor.apply(work, target)
             except ValueError:
                 continue
 
-            node_id = target.name if target.name else target.output[0]
             ledger.append(
                 MutationRecord(
                     node_name=node_id,
