@@ -18,6 +18,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -r requirements-dev.txt
       - run: pytest -q
+      - name: Command-line smoke test
+        run: |
+          python examples/make_sample_model.py
+          python fuzz.py examples/sample_model.onnx --depth 10 --seed 1 --quiet
 
   frontend:
     runs-on: ubuntu-latest

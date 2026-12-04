@@ -72,3 +72,34 @@ def test_nan_results_are_sent_as_valid_json(sample_model, monkeypatch):
     assert len(bugs) >= 1
     assert bugs[0]["data"]["delta"] == "NaN"
     assert any(p["type"] == "summary" for p in packets)
+
+
+def test_same_seed_gives_same_run(sample_model):
+    # Two runs with the same seed must produce the same chart values.
+    import threading
+
+    from server import _run_fuzz_job
+
+    def run_once():
+        deltas = []
+
+        def emit(kind, **payload):
+            if kind == "chart_update":
+                deltas.append(payload["delta"])
+
+        job = {
+            "model_bytes": sample_model.SerializeToString(),
+            "seed_bytes": None,
+            "campaign_mode": False,
+            "num_sessions": 1,
+            "execution_provider": "CPUExecutionProvider",
+            "mutation_depth": 10,
+            "tolerance_tau": 1e-4,
+            "random_seed": 7,
+            "model_filename": "sample.onnx",
+            "seed_filename": None,
+        }
+        _run_fuzz_job(job, emit, threading.Event())
+        return deltas
+
+    assert run_once() == run_once()
