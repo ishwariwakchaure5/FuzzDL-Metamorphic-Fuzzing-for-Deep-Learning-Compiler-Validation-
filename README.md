@@ -1,181 +1,179 @@
-# FuzzDL — Metamorphic Fuzzing for Deep Learning Compiler Validation
+# FuzzDL: Metamorphic Fuzzing for Deep Learning Compiler Validation
 
-An automated robustness testing framework for deep learning compilers, performing metamorphic testing over ONNX computational graphs to expose correctness regressions, layout-sensitive behavior, and numerical stability traps introduced by compiler optimization passes.
+[![Tests](https://github.com/ishwariwakchaure5/FuzzDL-Metamorphic-Fuzzing-for-Deep-Learning-Compiler-Validation-/actions/workflows/tests.yml/badge.svg)](https://github.com/ishwariwakchaure5/FuzzDL-Metamorphic-Fuzzing-for-Deep-Learning-Compiler-Validation-/actions/workflows/tests.yml)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-backend-009688?logo=fastapi&logoColor=white)
+![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=white)
+![ONNX Runtime](https://img.shields.io/badge/ONNX-Runtime-005CED)
+![License](https://img.shields.io/badge/License-MIT-green)
 
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white) ![FastAPI](https://img.shields.io/badge/FastAPI-0.110-009688?logo=fastapi&logoColor=white) ![React](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=white) ![ONNX](https://img.shields.io/badge/ONNX-Runtime-005CED) ![License](https://img.shields.io/badge/License-MIT-green)
+FuzzDL tests a deep learning compiler (here, ONNX Runtime and its graph optimizer) without needing to know the "right answer" for any model.
 
-## Table of Contents
+It takes an ONNX model, rewrites its graph in ways that **should not change the result** (for example, adding `sin²(x) + cos²(x) − 1` to a tensor, which is always zero), runs the original and the rewritten model on the same inputs, and flags any case where the outputs differ by more than a tolerance `τ`. If they differ, either the compiler mishandled the rewritten graph or the rewrite exposed a numerical weakness. Both are worth knowing.
 
-1. [Overview](#overview)
-2. [System Architecture](#system-architecture)
-3. [The Five-Phase Pipeline](#the-five-phase-pipeline)
-4. [Features](#features)
-5. [Tech Stack](#tech-stack)
-6. [Project Structure](#project-structure)
-7. [Installation](#installation)
-8. [Running the System](#running-the-system)
-9. [API Reference](#api-reference)
-10. [Usage Guide](#usage-guide)
-11. [Limitations](#limitations)
-12. [Future Work](#future-work)
+This idea is called **metamorphic testing**: you can't check one output against a known answer, but you can check that two runs which must agree really do agree.
 
-## Overview
-
-FuzzDL applies metamorphic testing to ONNX models: it mutates a model's computational graph in structured, semantics-preserving ways, executes both the original and mutated graphs via ONNX Runtime, and flags cases where outputs diverge beyond a configurable numerical tolerance — surfacing bugs in compiler optimization passes that a simple correctness test would miss.
-
-A single command (`run.py`) launches both the backend and a real-time web dashboard for configuring runs, watching live telemetry, and triaging discovered bugs.
-
-## System Architecture
+## How it works
 
 ```text
-┌──────────────────────────────────────────────────────────┐
-│              React + Vite Frontend (port 5173)            │
-│  SidebarControls │ MetricCard │ TelemetryPlaceholder       │
-│  BugsTable │ LogsConsole                                   │
-└───────────────────────────┬────────────────────────────────┘
-                            │ POST /api/fuzz (multipart upload)
-                            │ WS /api/ws/fuzz/{job_id}
-                            ▼
-┌──────────────────────────────────────────────────────────┐
-│           FastAPI Backend — server.py (port 8080)         │
-│                                                              │
-│  Phase 1   ingestor.py        Load + validate ONNX graph   │
-│  Phase 2   transformations.py Guided mutation (heuristic    │
-│                                engine + trap visitors)      │
-│  Phase 3   executor.py        Execute via ONNX Runtime      │
-│  Phase 4   detector.py        Numerical oracle (NumPy)      │
-│  Phase 5   delta_debugger.py  Bisect mutation ledger to     │
-│                                isolate minimal failing case  │
-└──────────────────────────────────────────────────────────┘
+            ┌─────────────┐   upload .onnx (+ optional .npz inputs)
+            │  React UI   │ ─────────────────────────────────────────┐
+            │  (Vite)     │ ◀──── live logs, chart, bugs (WebSocket) │
+            └─────────────┘                                          ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│ FastAPI server (server.py)                                               │
+│                                                                          │
+│ 1. Ingest     backend/ingestor.py        load + onnx.checker validation  │
+│ 2. Mutate     backend/transformations.py pick a node, pick a trap,       │
+│                                          splice it into the graph        │
+│ 3. Execute    backend/executor.py        run original and mutant in ORT  │
+│ 4. Compare    backend/detector.py        max |original − mutant| vs τ    │
+│ 5. Shrink     backend/delta_debugger.py  find the smallest set of        │
+│                                          mutations that still fails      │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
-## The Five-Phase Pipeline
+Each iteration adds one trap to the graph. If the mutant still matches the original, it is kept and the next trap is added on top, so the graph gets more complex over time. If it diverges, the mutation is reported as a bug and the graph is rolled back. Every mutant is always compared against the **original** model's outputs, so small errors cannot quietly add up.
 
-1. **Ingestion** (`ingestor.py`) — loads an ONNX model from disk/upload and validates it against the ONNX schema.
-2. **Guided Mutation** (`transformations.py`) — applies graph mutations via a weighted heuristic engine, using "trap visitors" designed to target layout-sensitive and numerically unstable operations.
-3. **Execution** (`executor.py`) — runs both the original and mutated graphs through ONNX Runtime with resolved shapes and generated dummy input feeds.
-4. **Divergence Detection** (`detector.py`) — a strict numerical oracle compares outputs between original and mutated runs against a configurable tolerance (`tolerance_tau`).
-5. **Delta Debugging** (`delta_debugger.py`) — when a divergence is found, bisects the mutation ledger to isolate the minimal set of mutations that reproduce the failure.
+### The traps
 
-## Features
+Each trap wraps one node's output `x` in a small subgraph that is mathematically equal to `x`. The heuristic engine chooses a trap based on the node's op type (Conv, Gemm, MatMul, Add and Relu have their own weights).
 
-- Automated metamorphic testing over ONNX computational graphs
-- Guided mutation engine with weighted heuristics, not purely random fuzzing
-- Real-time telemetry dashboard (live chart of divergence delta per iteration, via WebSocket)
-- Interactive bug triage table with streaming execution logs
-- Delta debugging to isolate minimal failure-reproducing mutations
-- Configurable mutation depth, numerical tolerance, execution provider, and multi-session campaign mode
-- CSV report export for discovered traps/anomalies
+| Trap | What it inserts | What it stresses |
+|---|---|---|
+| `math_trap` | `x + (sin²(x) + cos²(x) − 1)` | elementwise fusion, folding of trig identities |
+| `layout_trap` | `Reshape(Reshape(x, [-1]), Shape(x))` | layout and reshape elimination passes |
+| `transcendental_trap` | `log(exp(x))` | Exp/Log simplification and float overflow handling |
+| `dead_code_trap` | `x + 0 · cos(sin(sin(sin(x))))` | dead code elimination, multiply-by-zero folding |
+| `dynamic_shape_trap` | `x + (Size(NonZero([1])) − 1)` | shape ops whose value is only known at run time |
 
-## Tech Stack
+The trap is placed right after the node it wraps, and the original tensor name is kept, so the graph stays topologically sorted and the model's output names never change.
 
-**Backend:** Python 3.10+, FastAPI, ONNX, ONNX Runtime, NumPy
-**Frontend:** React 18, Vite, TypeScript, Tailwind CSS, Recharts
-**Transport:** Native FastAPI WebSockets for real-time job streaming
+## Quick start
 
-## Project Structure
-
-```text
-cdproject/
-├── run.py                  # Single-command launcher: spawns uvicorn + npm dev together
-├── server.py                # FastAPI app, job management, WebSocket streaming
-├── backend/
-│   ├── ingestor.py          # Phase 1: ONNX loading + schema validation
-│   ├── transformations.py   # Phase 2: guided mutation engine
-│   ├── executor.py          # Phase 3: ONNX Runtime execution
-│   ├── detector.py          # Phase 4: numerical divergence oracle
-│   ├── delta_debugger.py    # Phase 5: bisecting mutation ledgers
-│   └── models.py            # Shared immutable pipeline records
-├── frontend/
-│   ├── src/
-│   │   ├── components/
-│   │   │   ├── SidebarControls.tsx
-│   │   │   ├── MetricCard.tsx
-│   │   │   ├── TelemetryPlaceholder.tsx   # Live divergence chart (Recharts)
-│   │   │   ├── BugsTable.tsx
-│   │   │   └── LogsConsole.tsx
-│   │   ├── App.tsx
-│   │   └── main.tsx
-│   └── package.json
-├── requirements.txt
-└── README.md
-```
-
-## Installation
-
-**Prerequisites:** Python 3.10+, Node.js 18+, npm.
+You need Python 3.10+ and Node.js 18+.
 
 ```bash
-git clone https://github.com/ishwariwakchaure5/FuzzDL-Metamorphic-Fuzzing-for-Deep-Learning-Compiler-Validation-.git
-cd FuzzDL-Metamorphic-Fuzzing-for-Deep-Learning-Compiler-Validation-
+git clone https://github.com/ishwariwakchaure5/FuzzDL-Metamorphic-Fuzzing-for-Deep-Learning-Compiler-Validation-.git fuzzdl
+cd fuzzdl
 
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-cd frontend
-npm install
-cd ..
+cd frontend && npm install && cd ..
 ```
 
-## Running the System
+Make a small model to test with (Conv → Relu → Flatten → Gemm → Add):
 
-**One command, both servers:**
+```bash
+python examples/make_sample_model.py
+```
+
+Start the backend and the dashboard together:
+
 ```bash
 python run.py
 ```
-This starts the FastAPI backend (`uvicorn server:app`, port 8080) and the Vite frontend (port 5173) together, with colorized combined logs in one terminal.
 
-**Or run them separately:**
+Open http://localhost:5173, upload `examples/sample_model.onnx`, and press launch.
+
+You can also run the two parts on their own:
+
 ```bash
-# Terminal 1
-uvicorn server:app --host 0.0.0.0 --port 8080 --reload
+uvicorn server:app --port 8080 --reload
+```
 
-# Terminal 2
+```bash
 cd frontend && npm run dev
 ```
 
-## API Reference
+The dashboard talks to `http://localhost:8080` by default. Set `VITE_API_BASE_URL` to point it somewhere else.
 
-**`POST /api/fuzz`** — create a fuzzing job (multipart form)
+## Running the tests
 
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `model_file` | file | required | ONNX model to test |
-| `seed_file` | file | optional | `.npz` seed inputs |
-| `campaign_mode` | bool | `false` | Run multiple sessions |
-| `num_sessions` | int | `5` | Sessions if campaign mode is on (1–100) |
-| `execution_provider` | string | `CPUExecutionProvider` | ONNX Runtime execution provider |
-| `mutation_depth` | int | `50` | Mutation iterations (1–100) |
-| `tolerance_tau` | float | `1e-4` | Numerical divergence threshold |
-
-Response:
-```json
-{
-  "job_id": "a1b2c3...",
-  "ws_path": "/api/ws/fuzz/a1b2c3...",
-  "message": "Job created. Connect websocket to start streaming fuzz events."
-}
+```bash
+pip install -r requirements-dev.txt
+pytest
 ```
 
-**`WS /api/ws/fuzz/{job_id}`** — connect after job creation to receive real-time streamed events: telemetry points, log lines, and discovered bugs, until the run completes.
+The tests check that:
 
-## Usage Guide
+- every trap, on several kinds of node in the sample model, gives a valid ONNX graph with the same outputs as before,
+- the detector passes equal outputs and fails on large differences and NaNs,
+- the delta debugger picks out the one bad mutation from a longer list (using a fake "buggy compiler"),
+- a full job runs end to end through the HTTP + WebSocket API.
 
-1. Run `python run.py` and open the printed Vite URL (typically `http://localhost:5173`).
-2. Upload a target `.onnx` model, optionally with a `.npz` seed input file.
-3. Configure mutation depth, tolerance, execution provider, and campaign settings in the sidebar.
-4. Launch the run and watch live telemetry, streaming logs, and the bugs table populate in real time.
-5. Export the CSV report of discovered traps for further analysis or CI integration.
+## API
+
+**`POST /api/fuzz`** creates a job (multipart form).
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `model_file` | file | required | ONNX model to test |
+| `seed_file` | file | none | `.npz` file with one array per model input. If missing, random inputs are generated. |
+| `campaign_mode` | bool | `false` | Run several independent sessions |
+| `num_sessions` | int | `5` | Number of sessions when campaign mode is on (1 to 100) |
+| `execution_provider` | string | `CPUExecutionProvider` | ONNX Runtime provider (CPU is always kept as a fallback) |
+| `mutation_depth` | int | `50` | Number of mutation iterations per session (1 to 100) |
+| `tolerance_tau` | float | `1e-4` | Largest allowed absolute difference between outputs |
+
+It returns a `job_id` and a `ws_path`.
+
+**`WS /api/ws/fuzz/{job_id}`** starts the job and streams JSON messages:
+
+| `type` | Contents |
+|---|---|
+| `log` | `message`: one line of the run log |
+| `chart_update` | `iteration`, `delta`: one point for the live chart |
+| `bug_found` | `data`: `session_id`, `node_name`, `trap_type`, `delta` |
+| `summary` | `data`: totals, pass rate, per-session summaries, all bugs |
+
+The socket closes when the job is done.
+
+## Project layout
+
+```text
+fuzzdl/
+├── run.py                    # starts backend + frontend in one terminal
+├── server.py                 # FastAPI app, job loop, WebSocket streaming
+├── backend/
+│   ├── ingestor.py           # load and validate ONNX
+│   ├── transformations.py    # heuristic engine + the five traps
+│   ├── executor.py           # ONNX Runtime backend, input generation
+│   ├── detector.py           # output comparison (the oracle)
+│   ├── delta_debugger.py     # shrink a failing mutation list
+│   └── models.py             # MutationRecord
+├── examples/
+│   └── make_sample_model.py  # builds a small test model
+├── tests/                    # pytest suite
+├── frontend/                 # React + Vite + Tailwind + Recharts dashboard
+├── requirements.txt
+└── requirements-dev.txt
+```
+
+## Reading the results
+
+A reported bug means the mutant's output moved more than `τ` away from the original. Some things to keep in mind:
+
+- `transcendental_trap` can fail for honest float reasons: `exp(x)` overflows float32 when `x` is above about 88, so `log(exp(x))` becomes `inf`. That is a numerical stability finding, not necessarily a compiler bug.
+- `math_trap` adds a rounding error of about `1e-7` per element. Setting `τ` far below that will report false positives.
+- A `FATAL_COMPILER_ERROR` row means ONNX Runtime crashed while loading or running a graph that passed validation. That is the strongest kind of finding.
 
 ## Limitations
 
-- No automated test suite yet covering the mutation engine or divergence detector.
-- Single-machine execution only — no distributed fuzzing across multiple workers.
-- `tolerance_tau` is currently a single global threshold rather than being adaptive per-operator.
+- Only ONNX Runtime is wired in. Other compilers (TVM, TensorRT, OpenVINO) would need their own `CompilerBackend`.
+- Each iteration adds one trap, so the delta debugger usually has a single mutation to work with. It becomes more useful when several traps are applied per iteration.
+- Traps only target float32 tensors (except `layout_trap`, which works on any type).
+- `τ` is one global threshold rather than a per-operator one.
+- Jobs are kept in memory, on one machine.
 
-## Future Work
+## Ideas for later
 
-- Add a pytest suite covering each pipeline phase independently
-- Support GPU execution providers for larger models
-- Publish a benchmark comparing trap-detection rate across different ONNX Runtime optimization levels
+- Compare optimization levels against each other (for example `ORT_DISABLE_ALL` vs `ORT_ENABLE_ALL`) as a second oracle.
+- Add a TVM backend.
+- Save each failing mutant to disk as a ready-to-share reproducer.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
