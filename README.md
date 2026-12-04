@@ -13,6 +13,16 @@ It takes an ONNX model, rewrites its graph in ways that **should not change the 
 
 This idea is called **metamorphic testing**: you can't check one output against a known answer, but you can check that two runs which must agree really do agree.
 
+![FuzzDL dashboard after a 3-session run](docs/dashboard.png)
+
+**Highlights**
+
+- 5 semantics-preserving graph traps, picked per operator by a weighted heuristic engine
+- Every mutant is checked against the original model, with a configurable tolerance `τ`
+- Delta debugging shrinks a failing mutation list down to the cause
+- Live dashboard (FastAPI + WebSocket + React) and a command-line runner for CI
+- Repeatable runs with `--seed`, a pytest suite and GitHub Actions CI
+
 ## How it works
 
 ```text
@@ -90,6 +100,36 @@ cd frontend && npm run dev
 
 The dashboard talks to `http://localhost:8080` by default. Set `VITE_API_BASE_URL` to point it somewhere else.
 
+### Command line (no dashboard)
+
+```bash
+python fuzz.py examples/sample_model.onnx --sessions 5 --depth 50 --seed 42 --report bugs.csv
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--sessions` | `1` | Number of independent sessions |
+| `--depth` | `50` | Mutation iterations per session |
+| `--tau` | `1e-4` | Largest allowed absolute difference |
+| `--seed` | random | Same seed gives the same mutations and inputs |
+| `--inputs` | none | `.npz` file with one array per model input |
+| `--provider` | `CPUExecutionProvider` | ONNX Runtime provider |
+| `--report` | none | Save found bugs to a CSV file |
+
+It exits with code `1` if any bug is found, so it can be used as a check in CI.
+
+## Results on the sample model
+
+| Run | Iterations | Reported |
+|---|---|---|
+| `--sessions 40 --depth 50 --seed 1` (τ = 1e-4) | 2,000 | 0 bugs, 100% of sessions pass |
+| 40 seeds × 50 iterations, before the `Exp` fix below | 2,000 | a false NaN alarm |
+| `--sessions 3 --depth 50 --tau 1e-9` | 150 | 18 to 20 "bugs", all float rounding of about 1e-7 |
+
+The largest difference seen at τ = 1e-4 was about 5e-7, which is normal float32 rounding. ONNX Runtime on CPU handled every trap correctly, which is expected for a mature compiler.
+
+The most useful finding was in the fuzzer itself. An early run reported NaN. Re-running the failing mutant with all ONNX Runtime optimizations turned off still gave NaN, so the compiler was not at fault. The cause was the `log(exp(x))` trap being stacked on another trap's `Exp` node, which gives `exp(exp(x))` and overflows float32. That trap now skips `Exp` nodes, and the false alarms went away.
+
 ## Running the tests
 
 ```bash
@@ -117,6 +157,7 @@ The tests check that:
 | `execution_provider` | string | `CPUExecutionProvider` | ONNX Runtime provider (CPU is always kept as a fallback) |
 | `mutation_depth` | int | `50` | Number of mutation iterations per session (1 to 100) |
 | `tolerance_tau` | float | `1e-4` | Largest allowed absolute difference between outputs |
+| `random_seed` | int | none | Set it to repeat a run exactly |
 
 It returns a `job_id` and a `ws_path`.
 
@@ -136,6 +177,7 @@ The socket closes when the job is done.
 ```text
 fuzzdl/
 ├── run.py                    # starts backend + frontend in one terminal
+├── fuzz.py                   # command-line runner (no dashboard)
 ├── server.py                 # FastAPI app, job loop, WebSocket streaming
 ├── backend/
 │   ├── ingestor.py           # load and validate ONNX
@@ -147,6 +189,7 @@ fuzzdl/
 ├── examples/
 │   └── make_sample_model.py  # builds a small test model
 ├── tests/                    # pytest suite
+├── docs/                     # screenshot for this README
 ├── frontend/                 # React + Vite + Tailwind + Recharts dashboard
 ├── requirements.txt
 └── requirements-dev.txt
