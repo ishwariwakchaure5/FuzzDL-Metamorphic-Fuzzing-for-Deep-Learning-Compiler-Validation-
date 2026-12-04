@@ -6,6 +6,7 @@ import asyncio
 import copy
 import io
 import math
+import random
 import tempfile
 import threading
 import uuid
@@ -50,6 +51,25 @@ def _is_fatal_runtime_error(exc: Exception) -> bool:
     ):
         return True
     return False
+
+
+def _record_crash(
+    emit: Callable[..., None],
+    session_id: int,
+    session_bugs: list[dict[str, Any]],
+    all_bugs: list[dict[str, Any]],
+) -> None:
+    """Report an ONNX Runtime crash as the most serious kind of bug."""
+    emit("log", message="CRITICAL: Compiler Runtime Crash detected! Logging and skipping session.")
+    bug = {
+        "session_id": session_id,
+        "node_name": "<runtime>",
+        "trap_type": "FATAL_COMPILER_ERROR",
+        "delta": "Infinity",
+    }
+    session_bugs.append(bug)
+    all_bugs.append(bug)
+    emit("bug_found", data=bug)
 
 
 def _default_heuristic_engine() -> HeuristicEngine:
@@ -161,7 +181,13 @@ def _run_fuzz_job(
                 break
             emit("log", message=f"=== Session {session_id}/{total_sessions} started ===")
             ingestor = ONNXIngestor()
-            mutator = GuidedMutator(engine=_default_heuristic_engine(), depth=1)
+            # Same seed gives the same mutations and the same random inputs.
+            rng = random.Random()
+            if job.get("random_seed") is not None:
+                session_seed = job["random_seed"] + session_id
+                rng = random.Random(session_seed)
+                np.random.seed(session_seed)
+            mutator = GuidedMutator(engine=_default_heuristic_engine(), depth=1, rng=rng)
             backend = ORTBackend()
             executor = PipelineExecutor(backend, provider=job["execution_provider"])
             oracle = DivergenceDetector()
@@ -170,7 +196,6 @@ def _run_fuzz_job(
             base_model = ingestor.load_and_freeze(str(tmp_path))
             working_model = base_model
             session_bugs: list[dict[str, Any]] = []
-            session_fail_signatures: list[str] = []
             session_iterations_executed = 0
             session_aborted_by_fatal = False
 
@@ -182,22 +207,7 @@ def _run_fuzz_job(
                 baseline_outputs = executor.run_with_feeds(base_model, feeds)
             except Exception as exc:
                 if _is_fatal_runtime_error(exc):
-                    emit(
-                        "log",
-                        message=(
-                            "CRITICAL: Compiler Runtime Crash detected! Logging and skipping session."
-                        ),
-                    )
-                    fatal_bug = {
-                        "session_id": session_id,
-                        "node_name": "<runtime>",
-                        "trap_type": "FATAL_COMPILER_ERROR",
-                        "delta": "Infinity",
-                    }
-                    session_bugs.append(fatal_bug)
-                    all_discovered_bugs.append(fatal_bug)
-                    session_fail_signatures.append("FATAL_COMPILER_ERROR")
-                    emit("bug_found", data=fatal_bug)
+                    _record_crash(emit, session_id, session_bugs, all_discovered_bugs)
                     session_aborted_by_fatal = True
                 else:
                     emit("log", message=f"Session initialization failed: {exc}")
@@ -219,22 +229,7 @@ def _run_fuzz_job(
                     continue
                 except Exception as exc:
                     if _is_fatal_runtime_error(exc):
-                        emit(
-                            "log",
-                            message=(
-                                "CRITICAL: Compiler Runtime Crash detected! Logging and skipping session."
-                            ),
-                        )
-                        fatal_bug = {
-                            "session_id": session_id,
-                            "node_name": "<runtime>",
-                            "trap_type": "FATAL_COMPILER_ERROR",
-                            "delta": "Infinity",
-                        }
-                        session_bugs.append(fatal_bug)
-                        all_discovered_bugs.append(fatal_bug)
-                        session_fail_signatures.append("FATAL_COMPILER_ERROR")
-                        emit("bug_found", data=fatal_bug)
+                        _record_crash(emit, session_id, session_bugs, all_discovered_bugs)
                         # Revert to stable state, abort current session, continue campaign.
                         working_model = copy.deepcopy(base_model)
                         session_aborted_by_fatal = True
@@ -298,6 +293,7 @@ def _run_fuzz_job(
                                 ledger=tuple(iter_ledger),
                                 inputs=feeds,
                                 threshold=job["tolerance_tau"],
+                                baseline_outputs=baseline_outputs,
                             )
                         except Exception as exc:
                             # Shrinking failed, so keep the full ledger as the answer.
@@ -321,7 +317,6 @@ def _run_fuzz_job(
                         }
                     session_bugs.append(bug)
                     all_discovered_bugs.append(bug)
-                    session_fail_signatures.append(f"{bug['node_name']}:{bug['trap_type']}")
 
                     emit("bug_found", data=bug)
                     working_model = healthy_backup
@@ -336,7 +331,7 @@ def _run_fuzz_job(
                 "Session ID": session_id,
                 "Total Iterations Executed": session_iterations_executed,
                 "Number of Bugs Found": len(session_bugs),
-                "Failing Nodes/Traps": session_fail_signatures,
+                "Failing Nodes/Traps": [f"{b['node_name']}:{b['trap_type']}" for b in session_bugs],
             }
             session_summaries.append(session_summary)
             emit(
@@ -385,6 +380,7 @@ async def create_fuzz_job(
     execution_provider: str = Form(default="CPUExecutionProvider"),
     mutation_depth: int = Form(default=50),
     tolerance_tau: float = Form(default=1e-4),
+    random_seed: int | None = Form(default=None),
 ):
     if mutation_depth < 1 or mutation_depth > 100:
         raise HTTPException(status_code=400, detail="mutation_depth must be in [1, 100]")
@@ -405,6 +401,7 @@ async def create_fuzz_job(
         "execution_provider": execution_provider,
         "mutation_depth": int(mutation_depth),
         "tolerance_tau": float(tolerance_tau),
+        "random_seed": random_seed,
         "model_filename": model_file.filename or "uploaded.onnx",
         "seed_filename": seed_file.filename if seed_file is not None else None,
     }

@@ -87,6 +87,11 @@ class DeltaDebugger:
     ) -> bool:
         """Return ``True`` iff ``mutations`` reproduces an oracle failure (divergence)."""
         work = copy.deepcopy(baseline_model)
+        # Same as the mutator: fill in inner tensor types so float traps can be replayed.
+        try:
+            work = onnx.shape_inference.infer_shapes(work)
+        except Exception:
+            pass
         try:
             apply_mutation_records(work, mutations)
         except ValueError:
@@ -106,6 +111,7 @@ class DeltaDebugger:
         inputs: dict[str, np.ndarray],
         *,
         threshold: float = _DEFAULT_COMPARE_THRESHOLD,
+        baseline_outputs: dict[str, np.ndarray] | None = None,
     ) -> tuple[MutationRecord, ...]:
         """Shrink ``ledger`` via binary splitting while preserving a failing oracle verdict.
 
@@ -116,9 +122,12 @@ class DeltaDebugger:
         if not ledger:
             raise ValueError("ledger must be non-empty for delta debugging.")
 
-        baseline_copy = copy.deepcopy(baseline_model)
-        self.executor.initialize_session(baseline_copy, provider=self.provider)
-        baseline_outputs = self.executor.run(inputs)
+        # Compare with the given outputs (normally the original model's),
+        # otherwise with the outputs of baseline_model itself.
+        if baseline_outputs is None:
+            baseline_copy = copy.deepcopy(baseline_model)
+            self.executor.initialize_session(baseline_copy, provider=self.provider)
+            baseline_outputs = self.executor.run(inputs)
 
         if not self._test_mutations(
             ledger,

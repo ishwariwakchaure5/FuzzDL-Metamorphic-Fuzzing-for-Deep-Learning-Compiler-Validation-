@@ -13,13 +13,3 @@ class MutationRecord:
     target_op_type: str
     trap_applied: str
 
-
-@dataclass(frozen=True, slots=True)
-class IterationResult:
-    """Outcome and bookkeeping for one fuzzing iteration."""
-
-    iteration_num: int
-    passed: bool
-    delta: float
-    time_taken: float
-    ledger: list[MutationRecord]
