@@ -69,3 +69,13 @@ def test_heuristic_engine_follows_weights():
     rng = random.Random(0)
     for _ in range(20):
         assert engine.pick_trap("Conv", rng) == "math_trap"
+
+
+def test_log_exp_trap_skips_exp_nodes(sample_model):
+    # exp(exp(x)) overflows float32, so this trap must not wrap an Exp node.
+    model = onnx.shape_inference.infer_shapes(sample_model)
+    TranscendentalSaboteur().apply(model, find_node(model, "relu1"))
+    model = onnx.shape_inference.infer_shapes(model)
+    exp_node = [n for n in model.graph.node if n.op_type == "Exp"][0]
+    with pytest.raises(ValueError):
+        TranscendentalSaboteur().apply(model, exp_node)

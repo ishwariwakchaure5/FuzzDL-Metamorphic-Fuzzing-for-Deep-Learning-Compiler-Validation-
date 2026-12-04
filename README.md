@@ -156,7 +156,9 @@ fuzzdl/
 
 A reported bug means the mutant's output moved more than `τ` away from the original. Some things to keep in mind:
 
-- `transcendental_trap` can fail for honest float reasons: `exp(x)` overflows float32 when `x` is above about 88, so `log(exp(x))` becomes `inf`. That is a numerical stability finding, not necessarily a compiler bug.
+- `transcendental_trap` can fail for honest float reasons: `exp(x)` overflows float32 when `x` is above about 88, so `log(exp(x))` becomes `inf`. That is a numerical stability finding, not necessarily a compiler bug. To avoid the most common false alarm, this trap never wraps an `Exp` node (that would give `exp(exp(x))`, which overflows for `x` above about 4.5).
+- To tell a compiler bug from a float limit, run the failing mutant again with ONNX Runtime's graph optimizations turned off. If it still fails, the compiler is not to blame.
+- NaN and Infinity results are sent to the dashboard as the strings `"NaN"` and `"Infinity"`, because JSON cannot hold them as numbers.
 - `math_trap` adds a rounding error of about `1e-7` per element. Setting `τ` far below that will report false positives.
 - A `FATAL_COMPILER_ERROR` row means ONNX Runtime crashed while loading or running a graph that passed validation. That is the strongest kind of finding.
 

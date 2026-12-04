@@ -244,6 +244,9 @@ class TranscendentalSaboteur(TrapVisitor):
             raise ValueError(
                 "TranscendentalSaboteur requires a declared float tensor output."
             )
+        if node.op_type == "Exp":
+            # exp(exp(x)) overflows float32 even for small x, which gives a false alarm.
+            raise ValueError("TranscendentalSaboteur does not wrap Exp nodes.")
 
         prefix = f"fuzz_trans_{uuid.uuid4().hex[:8]}"
         src, orig = _detach_output(node, prefix)
