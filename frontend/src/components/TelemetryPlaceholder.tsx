@@ -2,7 +2,7 @@ import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'rec
 
 export type TelemetryPoint = {
   iteration: number
-  delta: number
+  delta: number | null
 }
 
 export function TelemetryPlaceholder({ data }: { data: TelemetryPoint[] }) {
@@ -42,8 +42,10 @@ export function TelemetryPlaceholder({ data }: { data: TelemetryPoint[] }) {
               color: '#f3f4f6',
             }}
             formatter={(value) => {
-              const numeric = typeof value === 'number' ? value : Number(value ?? 0)
-              return numeric.toExponential(6)
+              if (typeof value !== 'number') {
+                return 'NaN or Infinity'
+              }
+              return value.toExponential(6)
             }}
           />
           <Line

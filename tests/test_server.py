@@ -38,3 +38,37 @@ def test_bad_depth_is_rejected():
         data={"mutation_depth": "0"},
     )
     assert response.status_code == 400
+
+
+def test_nan_results_are_sent_as_valid_json(sample_model, monkeypatch):
+    # Pretend every mutant gives NaN. Browsers cannot parse a bare NaN in JSON.
+    import json
+
+    import server
+
+    monkeypatch.setattr(
+        server.DivergenceDetector, "compare", staticmethod(lambda *a, **k: (False, float("nan")))
+    )
+    client = TestClient(app)
+    response = client.post(
+        "/api/fuzz",
+        files={"model_file": ("sample.onnx", sample_model.SerializeToString())},
+        data={"mutation_depth": "3"},
+    )
+
+    def no_nan(text):
+        raise ValueError(f"not valid JSON for a browser: {text}")
+
+    raw_messages = []
+    with client.websocket_connect(response.json()["ws_path"]) as ws:
+        while True:
+            try:
+                raw_messages.append(ws.receive_text())
+            except Exception:
+                break
+
+    packets = [json.loads(raw, parse_constant=no_nan) for raw in raw_messages]
+    bugs = [p for p in packets if p["type"] == "bug_found"]
+    assert len(bugs) >= 1
+    assert bugs[0]["data"]["delta"] == "NaN"
+    assert any(p["type"] == "summary" for p in packets)

@@ -102,16 +102,19 @@ function App() {
           type: string
           message?: string
           iteration?: number
-          delta?: number
+          delta?: number | string
           data?: Record<string, unknown>
         }
         if (packet.type === 'log' && packet.message) {
           appendLog(packet.message)
           return
         }
-        if (packet.type === 'chart_update' && typeof packet.iteration === 'number' && typeof packet.delta === 'number') {
+        if (packet.type === 'chart_update' && typeof packet.iteration === 'number') {
+          // NaN and Infinity arrive as text. Leave a gap in the chart for them.
+          const value = Number(packet.delta)
+          const point = { iteration: packet.iteration, delta: Number.isFinite(value) ? value : null }
           setChartData((prev) => {
-            const next = [...prev, { iteration: packet.iteration!, delta: packet.delta! }]
+            const next = [...prev, point]
             return next.slice(-1500)
           })
           return
@@ -147,7 +150,7 @@ function App() {
   }
 
   return (
-    <div className="h-screen overflow-hidden bg-[#0b0b0f] text-slate-100">
+    <div className="h-screen overflow-auto bg-[#0b0b0f] text-slate-100">
       <div className="mx-auto flex h-full max-w-[1800px] gap-5 p-5">
         <SidebarControls onLaunch={handleLaunch} running={running} />
 
@@ -158,11 +161,11 @@ function App() {
           </header>
 
           <section className="grid min-h-0 flex-1 grid-cols-1 gap-4 xl:grid-cols-2">
-            <div className="flex min-h-0 flex-col rounded-3xl bg-[#15161b] p-5 shadow-2xl shadow-black/50">
+            <div className="flex min-h-[260px] flex-col rounded-3xl bg-[#15161b] p-5 shadow-2xl shadow-black/50">
               <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-slate-200">Live Telemetry Chart</h2>
               <TelemetryPlaceholder data={chartData} />
             </div>
-            <div className="flex min-h-0 flex-col rounded-3xl bg-[#15161b] p-5 shadow-2xl shadow-black/50">
+            <div className="flex min-h-[260px] flex-col rounded-3xl bg-[#15161b] p-5 shadow-2xl shadow-black/50">
               <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-slate-200">Execution Logs</h2>
               <LogsConsole logs={logs} />
             </div>

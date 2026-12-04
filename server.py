@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import io
+import math
 import tempfile
 import threading
 import uuid
@@ -110,6 +111,16 @@ def _load_seed_feeds(model, seed_bytes: bytes) -> dict[str, np.ndarray]:
         return {name: np.asarray(data[name]) for name in required_names}
 
 
+def _json_number(value: float) -> float | str:
+    """JSON has no NaN or Infinity, so send those as text the browser can read."""
+    value = float(value)
+    if math.isnan(value):
+        return "NaN"
+    if math.isinf(value):
+        return "Infinity" if value > 0 else "-Infinity"
+    return value
+
+
 async def _emit(websocket: WebSocket, packet_type: str, **payload: Any) -> None:
     msg = {"type": packet_type}
     msg.update(payload)
@@ -181,7 +192,7 @@ def _run_fuzz_job(
                         "session_id": session_id,
                         "node_name": "<runtime>",
                         "trap_type": "FATAL_COMPILER_ERROR",
-                        "delta": "INFINITY",
+                        "delta": "Infinity",
                     }
                     session_bugs.append(fatal_bug)
                     all_discovered_bugs.append(fatal_bug)
@@ -218,7 +229,7 @@ def _run_fuzz_job(
                             "session_id": session_id,
                             "node_name": "<runtime>",
                             "trap_type": "FATAL_COMPILER_ERROR",
-                            "delta": "INFINITY",
+                            "delta": "Infinity",
                         }
                         session_bugs.append(fatal_bug)
                         all_discovered_bugs.append(fatal_bug)
@@ -259,7 +270,7 @@ def _run_fuzz_job(
                 emit(
                     "chart_update",
                     iteration=global_iteration,
-                    delta=float(delta),
+                    delta=_json_number(delta),
                 )
 
                 applied = iter_ledger[-1] if iter_ledger else None
@@ -299,14 +310,14 @@ def _run_fuzz_job(
                             "session_id": session_id,
                             "node_name": root.node_name,
                             "trap_type": root.trap_applied,
-                            "delta": float(delta),
+                            "delta": _json_number(delta),
                         }
                     else:
                         bug = {
                             "session_id": session_id,
                             "node_name": "<unknown>",
                             "trap_type": "<unknown>",
-                            "delta": float(delta),
+                            "delta": _json_number(delta),
                         }
                     session_bugs.append(bug)
                     all_discovered_bugs.append(bug)
